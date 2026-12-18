@@ -9,6 +9,7 @@ coverage
 .env.*
 !.env.example
 .ipfs_mock
+data
 dkg_state.json
 dkg_state.enc.json
 deployed_addresses.json

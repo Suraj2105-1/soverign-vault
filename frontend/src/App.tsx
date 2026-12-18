@@ -876,6 +876,14 @@ function IssuerFlow({ onSelect, onBack }: { onSelect: (r: Role) => void, onBack:
                 Authenticate Node
               </button>
             </form>
+            <div style={{ marginTop: 18, textAlign: 'center' }}>
+              <button type="button" className="btn btn-secondary" style={{ width: '100%' }} onClick={() => { if (selectedOrg) onSelect(selectedOrg); }}>
+                Continue in Local Demo Mode (No Wallet)
+              </button>
+              <p style={{ fontSize: '0.72rem', color: 'var(--text-secondary)', marginTop: 8 }}>
+                Local demo only. Wallet login is not a server-side security check yet.
+              </p>
+            </div>
           </div>
         )}
 
@@ -1108,6 +1116,8 @@ export default function App() {
         setIssuedVCs(prev => [data.vc, ...prev]); 
         setRecentIssuedVC(data.vc); 
         setIssuerAttachment(""); 
+        setRevokeIndexToUpdate(Number(data.vc.credentialStatus.statusListIndex));
+        setRevocationIndex(Number(data.vc.credentialStatus.statusListIndex) + 1);
         setCredentialRequests(prev => prev.map(r => r.holderDID === issuerHolderDID ? { ...r, status: 'issued' } : r));
       }
       else alert("Credential Issuance Failed: " + data.message);
@@ -1135,11 +1145,17 @@ export default function App() {
         const proof = { proofType, solidityProof: data.solidityProof, publicSignals: data.publicSignals,
           holderDID: userVC.credentialSubject.id, credentialHash: data.credentialHash, nonce: data.nonce,
           revocationListId: userVC.credentialStatus.id, revocationIndex: userVC.credentialStatus.statusListIndex };
-        setZkProof(proof); setZkStatus('verified');
+        setZkProof(proof);
         const verifyRes = await fetch('/api/proof/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(proof) });
         const verifyData = await verifyRes.json();
-        if (verifyData.status === 'success') setVerificationLogs(prev => [verifyData.log, ...prev]);
-      } else { setZkStatus('failed'); }
+        if (verifyData.status === 'success') {
+          setVerificationLogs(prev => [verifyData.log, ...prev]);
+          setZkStatus('verified');
+        } else {
+          setZkStatus('failed');
+          alert("On-chain verification failed: " + verifyData.message);
+        }
+      } else { setZkStatus('failed'); alert("Proof generation failed: " + data.message); }
     } catch { setZkStatus('failed'); }
   };
 
@@ -1157,12 +1173,13 @@ export default function App() {
         const proof = { proofType, solidityProof: data.solidityProof, publicSignals: data.publicSignals,
           holderDID: userVC.credentialSubject.id, credentialHash: data.credentialHash, nonce: data.nonce,
           revocationListId: userVC.credentialStatus.id, revocationIndex: userVC.credentialStatus.statusListIndex };
-        setZkProof(proof); setZkStatus('verified');
+        setZkProof(proof);
         const verifyRes = await fetch('/api/proof/verify', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(proof) });
         const verifyData = await verifyRes.json();
         if (verifyData.status === 'success') {
           setVerificationLogs(prev => [verifyData.log, ...prev]);
           setNetworkSubmittedProof(proof);
+          setZkStatus('verified');
         } else { 
           setZkStatus('failed'); 
           alert("On-chain verification failed: " + verifyData.message);
@@ -1840,6 +1857,19 @@ export default function App() {
                     <TiltCard className="p-card-lg">
                       <h3 style={{ fontSize: '1.05rem', fontWeight: 600, marginBottom: 20 }}>Proof Forge</h3>
                       <ProofForge status={zkStatus} hasVC={!!userVC} />
+                      {userVC && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginTop: 16 }}>
+                          <button className="btn btn-primary" onClick={() => handleGenerateZKProof(0)} disabled={zkStatus === 'proving'}>
+                            Generate Age Proof & Verify On-Chain
+                          </button>
+                          <button className="btn btn-secondary" onClick={() => handleGenerateZKProof(1)} disabled={zkStatus === 'proving'}>
+                            Generate Income Proof & Verify
+                          </button>
+                          <button className="btn btn-secondary" onClick={() => handleGenerateZKProof(3)} disabled={zkStatus === 'proving'}>
+                            Generate Credit Score Proof & Verify
+                          </button>
+                        </div>
+                      )}
                     </TiltCard>
 
                     {userVC && (

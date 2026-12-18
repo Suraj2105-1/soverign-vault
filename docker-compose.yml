@@ -1,11 +1,119 @@
-# Local development / demo stack. Production should use a reverse proxy with TLS,
-# a managed database, secrets manager and a KMS/HSM-backed signer.
+# Local development / demo stack:
+#   PostgreSQL  - application data (DIDs, credentials, revocations, audit log)
+#   Redis       - single-use proof sessions / nonces (TTL, atomic GETDEL)
+#   MinIO       - encrypted/private object storage for DID docs & attachments
+#   Vault       - dev-mode secret store (API token, signer key, state key)
+#   RabbitMQ    - async event queue consumed by the worker
+#   Hardhat     - local chain + indexer writing chain events back into Postgres
+#
+# Production: replace dev-mode Vault with a real Vault/KMS, managed Postgres,
+# managed Redis, managed object storage, TLS reverse proxy, and a real threshold
+# DKG / HSM signer. See SECURITY_AUDIT.md §10.2.
+
 services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sovereign}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-sovereign_dev_pw}
+      POSTGRES_DB: ${POSTGRES_DB:-sovereign_vault}
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sovereign} -d ${POSTGRES_DB:-sovereign_vault}"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  redis:
+    image: redis:7-alpine
+    # Proof sessions are ephemeral by design; no persistence needed.
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  minio:
+    image: minio/minio:RELEASE.2024-12-18T13-15-44Z
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: ${S3_ACCESS_KEY:-sovereign}
+      MINIO_ROOT_PASSWORD: ${S3_SECRET_KEY:-sovereign_dev_s3_pw}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:9000/minio/health/live"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  rabbitmq:
+    image: rabbitmq:3.13-management-alpine
+    environment:
+      RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-sovereign}
+      RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASSWORD:-sovereign_dev_mq_pw}
+    ports:
+      - "127.0.0.1:15672:15672"
+    volumes:
+      - rabbitmqdata:/var/lib/rabbitmq
+    healthcheck:
+      test: ["CMD", "rabbitmq-diagnostics", "-q", "ping"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+    restart: unless-stopped
+
+  vault:
+    image: hashicorp/vault:1.17
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: ${VAULT_TOKEN:-dev-root-token}
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+      VAULT_ADDR: http://127.0.0.1:8200
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "127.0.0.1:8200:8200"
+    healthcheck:
+      test: ["CMD", "vault", "status"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+    restart: unless-stopped
+
+  vault-init:
+    image: hashicorp/vault:1.17
+    depends_on:
+      vault:
+        condition: service_healthy
+    environment:
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: ${VAULT_TOKEN:-dev-root-token}
+      API_AUTH_TOKEN: ${API_AUTH_TOKEN:?Set API_AUTH_TOKEN in .env}
+      STATE_ENCRYPTION_KEY: ${STATE_ENCRYPTION_KEY:?Set STATE_ENCRYPTION_KEY in .env}
+      SIGNER_KEY: ${SIGNER_KEY:?Set SIGNER_KEY in .env}
+    command:
+      - sh
+      - -c
+      - |
+        vault kv put secret/sovereign-vault \
+          API_AUTH_TOKEN="$$API_AUTH_TOKEN" \
+          STATE_ENCRYPTION_KEY="$$STATE_ENCRYPTION_KEY" \
+          SIGNER_KEY="$$SIGNER_KEY"
+    restart: "no"
+
   hardhat:
     build: .
     command: sh -c "npx hardhat compile && npx hardhat node --hostname 0.0.0.0"
     ports:
-      - "8545:8545"
+      - "127.0.0.1:8545:8545"
     volumes:
       - .:/app
       - /app/node_modules
@@ -17,18 +125,46 @@ services:
 
   dkg-service:
     build: .
-    command: gunicorn --bind 0.0.0.0:5000 --workers 1 --threads 8 --timeout 180 zk.verification_server:app
+    command: sh -c "alembic upgrade head && exec gunicorn --bind 0.0.0.0:5000 --workers 1 --threads 8 --timeout 180 zk.verification_server:app"
     env_file:
       - .env
     environment:
       HOST: 0.0.0.0
-      PORT: 5000
+      PORT: "5000"
+      RPC_URL: http://hardhat:8545
       AUTO_DEPLOY: "1"
+      DB_AUTO_CREATE: "0"
+      STORAGE_STRICT: "1"
+      SECRETS_BACKEND: vault
+      VAULT_ADDR: http://vault:8200
+      VAULT_TOKEN: ${VAULT_TOKEN:-dev-root-token}
+      VAULT_MOUNT_POINT: secret
+      VAULT_SECRET_PATH: sovereign-vault
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sovereign}:${POSTGRES_PASSWORD:-sovereign_dev_pw}@postgres:5432/${POSTGRES_DB:-sovereign_vault}
+      REDIS_URL: redis://redis:6379/0
+      S3_ENDPOINT: http://minio:9000
+      S3_ACCESS_KEY: ${S3_ACCESS_KEY:-sovereign}
+      S3_SECRET_KEY: ${S3_SECRET_KEY:-sovereign_dev_s3_pw}
+      S3_REGION: ${S3_REGION:-us-east-1}
+      S3_BUCKET_DID_DOCS: ${S3_BUCKET_DID_DOCS:-sv-did-docs}
+      S3_BUCKET_ATTACHMENTS: ${S3_BUCKET_ATTACHMENTS:-sv-attachments}
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-sovereign}:${RABBITMQ_PASSWORD:-sovereign_dev_mq_pw}@rabbitmq:5672/%2F
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-sv_events}
     ports:
-      - "5000:5000"
+      - "127.0.0.1:5000:5000"
     depends_on:
       hardhat:
         condition: service_healthy
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      minio:
+        condition: service_healthy
+      rabbitmq:
+        condition: service_healthy
+      vault-init:
+        condition: service_completed_successfully
     volumes:
       - .:/app
       - /app/node_modules
@@ -37,6 +173,39 @@ services:
       interval: 5s
       timeout: 3s
       retries: 30
+
+  worker:
+    build: .
+    command: python -m worker.worker
+    env_file:
+      - .env
+    environment:
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sovereign}:${POSTGRES_PASSWORD:-sovereign_dev_pw}@postgres:5432/${POSTGRES_DB:-sovereign_vault}
+      DB_AUTO_CREATE: "0"
+      RABBITMQ_URL: amqp://${RABBITMQ_USER:-sovereign}:${RABBITMQ_PASSWORD:-sovereign_dev_mq_pw}@rabbitmq:5672/%2F
+      RABBITMQ_QUEUE: ${RABBITMQ_QUEUE:-sv_events}
+    depends_on:
+      dkg-service:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - /app/node_modules
+
+  indexer:
+    build: .
+    command: python -m indexer.chain_indexer --interval 5
+    env_file:
+      - .env
+    environment:
+      RPC_URL: http://hardhat:8545
+      DATABASE_URL: postgresql+psycopg://${POSTGRES_USER:-sovereign}:${POSTGRES_PASSWORD:-sovereign_dev_pw}@postgres:5432/${POSTGRES_DB:-sovereign_vault}
+      DB_AUTO_CREATE: "0"
+    depends_on:
+      dkg-service:
+        condition: service_healthy
+    volumes:
+      - .:/app
+      - /app/node_modules
 
   frontend:
     build: .
@@ -47,7 +216,7 @@ services:
     environment:
       VITE_API_TARGET: http://dkg-service:5000
     ports:
-      - "5173:5173"
+      - "127.0.0.1:5173:5173"
     depends_on:
       dkg-service:
         condition: service_healthy
@@ -55,3 +224,8 @@ services:
       - .:/app
       - /app/node_modules
       - /app/frontend/node_modules
+
+volumes:
+  pgdata:
+  miniodata:
+  rabbitmqdata:

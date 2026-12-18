@@ -567,11 +567,19 @@ solved by editing this repo alone:
    wallet.
 4. **Production authentication/authorization** - one shared bearer token gates
    the API (never shipped to the browser; Vite dev proxy injects it). Replace
-   with per-user OIDC/SIWE sessions and RBAC, WAF/rate limiting, TLS reverse
-   proxy, Postgres/Redis shared state (the Flask dev server is single-process),
-   and real Stripe billing/entitlements if paid tiers ship.
-5. **Attachments still use plaintext local mock IPFS** - encrypt at rest or use
-   an encrypted object store; current `.ipfs_mock` is not a real IPFS node.
+   with per-user OIDC/SIWE sessions and RBAC, WAF/rate limiting and a TLS
+   reverse proxy. The storage layer now has PostgreSQL, Redis, MinIO, Vault,
+   RabbitMQ worker and chain indexer adapters plus a Compose stack, but the DKG
+   ceremony state is still single-process (gunicorn runs one worker) and the
+   external services have not been load/HA-tested; production must use managed
+   instances, backups and monitor them. Native dev without these env vars still
+   falls back to SQLite/in-memory/local files.
+5. **Attachments privacy** - attachments and DID documents go to MinIO/S3
+   private buckets when configured (local `.ipfs_mock` fallback for native
+   dev), but the object bytes are not application-encrypted and access control
+   relies on private buckets/credentials. Production needs per-holder
+   encryption, key rotation and object lifecycle/retention policies. This is
+   still not a real IPFS network.
 6. **External reviews** - circuit audit, smart-contract audit, web pen-test,
    multisig + timelock ownership, monitoring/incident response, and
    legal/privacy review before mainnet/real identity data.

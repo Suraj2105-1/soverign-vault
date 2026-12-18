@@ -57,5 +57,6 @@ deployed_addresses.json
 dkg_state.json
 dkg_state.enc.json*
 .ipfs_mock/
+data/
 bin/
 *.tmp

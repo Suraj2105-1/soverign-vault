@@ -9,7 +9,6 @@ import base64
 import secrets
 import threading
 import subprocess
-from collections import deque
 from datetime import datetime, timezone, timedelta
 
 # Add project root to python path to resolve local modules
@@ -29,25 +28,42 @@ from did.ipfs_storage import IPFSStorage
 from did.did_resolver import DIDResolver
 from did.vc_issuer import VCIssuer
 
+# Secrets may come from HashiCorp Vault (SECRETS_BACKEND=vault) or .env.
+# This must run before any module reads API_AUTH_TOKEN / STATE_ENCRYPTION_KEY.
+from storage.secrets import load_secrets_from_vault
+SECRETS_STATUS = load_secrets_from_vault()
+
+from storage import repo
+from storage.db import database_health, init_db
+from storage.kv import create_proof_store
+from storage.objects import init_object_store, object_store_status
+from storage.queue import get_publisher, queue_status
+
 # ---------------------------------------------------------------------------
 # Configuration (all deployment-specific values come from environment vars)
 # ---------------------------------------------------------------------------
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..'))
 DEPLOYED_ADDRESSES_PATH = os.path.join(BASE_DIR, 'deployed_addresses.json')
 STATE_FILE = os.path.join(BASE_DIR, 'zk', 'dkg_state.enc.json')
+DKG_STATE_DB_NAME = 'dkg_state'
 
 API_AUTH_TOKEN = os.environ.get('API_AUTH_TOKEN', '')
 STATE_ENCRYPTION_KEY_HEX = os.environ.get('STATE_ENCRYPTION_KEY', '')
 AUTO_DEPLOY = os.environ.get('AUTO_DEPLOY', '0') == '1'
+DB_AUTO_CREATE = os.environ.get('DB_AUTO_CREATE', '1') == '1'
 HOST = os.environ.get('HOST', '127.0.0.1')
 PORT = int(os.environ.get('PORT', '5000'))
+
+# Proof sessions live in Redis (TTL + atomic GETDEL) when REDIS_URL is set,
+# otherwise an in-process TTL store keeps local development working.
+proof_store = create_proof_store()
+publisher = get_publisher()
 
 APP_JSON_LIMIT = 1024 * 1024  # 1 MiB request cap
 MAX_ATTACHMENT_LEN = 100_000
 MAX_ATTRIBUTE_STR = 500
 MAX_ATTR_KEYS = 50
 PROOF_SESSION_TTL = 600       # seconds a generated proof may be submitted
-MAX_PENDING_PROOFS = 2000
 
 ADDRESS_RE = re.compile(r'^0x[0-9a-fA-F]{40}$')
 DID_RE = re.compile(r'^did:ethr:0x[0-9a-fA-F]{40}$')
@@ -58,17 +74,14 @@ app = Flask(__name__)
 app.config['MAX_CONTENT_LENGTH'] = APP_JSON_LIMIT
 
 # ---------------------------------------------------------------------------
-# Global state (single process; use external store for horizontal scaling)
+# Process-local DKG ceremony state (key shares held in memory only).
+# Persistent data lives in PostgreSQL/SQLite, Redis, MinIO/S3 and the chain.
 # ---------------------------------------------------------------------------
 participants = [DKGParticipant(i, 2, 5) for i in range(1, 6)]
 dkg_status = "idle"  # "idle", "complete"
 group_address = ""
 group_private_key = None
 group_public_key = None
-verification_logs = deque(maxlen=100)
-pending_proofs = {}
-allocated_revocation_indices = set()
-next_revocation_index = 0
 state_lock = threading.Lock()
 dkg_lock = threading.Lock()
 
@@ -113,11 +126,39 @@ def _state_key():
         return None
     return key if len(key) in (16, 24, 32) else None
 
-def save_dkg_state():
-    if not group_address or group_private_key is None:
-        return
+def _encrypt_state(payload: dict):
     key = _state_key()
     if not key:
+        return None
+    nonce = get_random_bytes(12)
+    cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
+    ciphertext, tag = cipher.encrypt_and_digest(json.dumps(payload).encode('utf-8'))
+    return {
+        "v": 1,
+        "nonce": base64.b64encode(nonce).decode(),
+        "tag": base64.b64encode(tag).decode(),
+        "ciphertext": base64.b64encode(ciphertext).decode(),
+    }
+
+def _decrypt_state(blob):
+    key = _state_key()
+    if not key or not isinstance(blob, dict):
+        return None
+    cipher = AES.new(key, AES.MODE_GCM, nonce=base64.b64decode(blob["nonce"]))
+    plaintext = cipher.decrypt_and_verify(
+        base64.b64decode(blob["ciphertext"]), base64.b64decode(blob["tag"])
+    )
+    return json.loads(plaintext.decode('utf-8'))
+
+def save_dkg_state():
+    """Persist DKG key material encrypted (AES-256-GCM) in the database.
+
+    The encryption key comes from the environment / Vault and is never stored
+    next to the ciphertext.
+    """
+    if not group_address or group_private_key is None:
+        return
+    if not _state_key():
         print("[DKG] STATE_ENCRYPTION_KEY not set; refusing to persist key material.")
         return
     try:
@@ -125,46 +166,37 @@ def save_dkg_state():
             "group_address": group_address,
             "group_private_key": hex(group_private_key),
             "shares": {str(p.id): hex(p.final_share) for p in participants if p.final_share is not None},
-            "allocated_revocation_indices": sorted(allocated_revocation_indices),
-            "next_revocation_index": next_revocation_index,
         }
-        nonce = get_random_bytes(12)
-        cipher = AES.new(key, AES.MODE_GCM, nonce=nonce)
-        ciphertext, tag = cipher.encrypt_and_digest(json.dumps(payload).encode('utf-8'))
-        blob = {
-            "v": 1,
-            "nonce": base64.b64encode(nonce).decode(),
-            "tag": base64.b64encode(tag).decode(),
-            "ciphertext": base64.b64encode(ciphertext).decode(),
-        }
-        tmp = STATE_FILE + '.tmp'
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.write(fd, json.dumps(blob).encode('utf-8'))
-        finally:
-            os.close(fd)
-        os.replace(tmp, STATE_FILE)
+        blob = _encrypt_state(payload)
+        repo.save_state_blob(DKG_STATE_DB_NAME, blob)
     except Exception as e:
         print(f"[DKG] Failed to save encrypted state: {e}")
 
 def load_dkg_state():
-    global group_address, group_private_key, group_public_key, dkg_status, allocated_revocation_indices, next_revocation_index
+    global group_address, group_private_key, group_public_key, dkg_status
     if os.path.exists(os.path.join(BASE_DIR, 'dkg_state.json')):
         print("[DKG] WARNING: legacy plaintext dkg_state.json found; delete it and rotate keys.")
-    if not os.path.exists(STATE_FILE):
-        return
-    key = _state_key()
-    if not key:
-        print("[DKG] STATE_ENCRYPTION_KEY missing; cannot load encrypted state.")
+    state = None
+    try:
+        blob = repo.load_state_blob(DKG_STATE_DB_NAME)
+        if blob is not None:
+            state = _decrypt_state(blob)
+    except Exception as e:
+        print(f"[DKG] Failed to load encrypted state from database: {e}")
+    if state is None and os.path.exists(STATE_FILE):
+        try:
+            with open(STATE_FILE, 'r', encoding='utf-8') as f:
+                blob = json.load(f)
+            state = _decrypt_state(blob)
+            if state is not None:
+                # Migrate legacy file-based encrypted state into the database.
+                repo.save_state_blob(DKG_STATE_DB_NAME, blob)
+                print("[DKG] Migrated legacy encrypted state file into database.")
+        except Exception as e:
+            print(f"[DKG] Failed to load legacy encrypted state file: {e}")
+    if not state:
         return
     try:
-        with open(STATE_FILE, 'r', encoding='utf-8') as f:
-            blob = json.load(f)
-        cipher = AES.new(key, AES.MODE_GCM, nonce=base64.b64decode(blob["nonce"]))
-        plaintext = cipher.decrypt_and_verify(
-            base64.b64decode(blob["ciphertext"]), base64.b64decode(blob["tag"])
-        )
-        state = json.loads(plaintext.decode('utf-8'))
         group_address = state.get("group_address") or ""
         gpk = state.get("group_private_key")
         if not group_address or not gpk:
@@ -179,12 +211,10 @@ def load_dkg_state():
                 p.verification_key = ec.point_mul(p.final_share, ec.get_generator())
             except Exception:
                 continue
-        allocated_revocation_indices = set(int(i) for i in (state.get("allocated_revocation_indices") or []))
-        next_revocation_index = int(state.get("next_revocation_index") or 0)
         dkg_status = "complete"
         print(f"[DKG] Loaded encrypted state for group: {group_address}")
     except Exception as e:
-        print(f"[DKG] Failed to load encrypted state: {e}")
+        print(f"[DKG] Failed to restore encrypted state: {e}")
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -315,13 +345,14 @@ def validate_attributes(attrs):
             raise ValueError(f"Unsupported attribute type: {k}")
     return cleaned
 
-def prune_pending_proofs(now):
-    expired = [n for n, s in pending_proofs.items() if s["expires"] <= now]
-    for n in expired:
-        pending_proofs.pop(n, None)
-    while len(pending_proofs) > MAX_PENDING_PROOFS:
-        oldest = min(pending_proofs, key=lambda n: pending_proofs[n]["expires"])
-        pending_proofs.pop(oldest, None)
+def publish_event(event: dict) -> None:
+    """Best-effort publish to RabbitMQ; DB writes remain the source of truth."""
+    if not isinstance(event, dict):
+        return
+    try:
+        publisher.publish(event)
+    except Exception:
+        pass
 
 # ---------------------------------------------------------------------------
 # Routes
@@ -339,12 +370,28 @@ def get_status():
                 addresses = json.load(f)
         except Exception:
             addresses = {}
+    try:
+        verification_logs = repo.recent_audit_logs(100)
+    except Exception:
+        verification_logs = []
+    try:
+        last_indexed = repo.latest_indexed_block()
+    except Exception:
+        last_indexed = 0
     return jsonify({
         "dkgStatus": dkg_status,
         "groupAddress": group_address,
         "contractAddresses": addresses,
-        "verificationLogs": list(verification_logs),
+        "verificationLogs": verification_logs,
         "participants": public_participants(),
+        "storage": {
+            "database": database_health(),
+            "proofSessions": proof_store.backend,
+            "objects": object_store_status(),
+            "queue": queue_status(),
+            "secrets": SECRETS_STATUS.get("backend", "env"),
+        },
+        "indexer": {"lastIndexedBlock": last_indexed},
     })
 
 @app.route('/api/dkg/start', methods=['POST'])
@@ -480,6 +527,17 @@ def did_create():
         blockchain_res = run_helper(["register-did", did_address, "0x" + pk_hex, ipfs_cid])
         if blockchain_res.get("status") != "success":
             return jsonify({"status": "error", "message": "On-chain DID registration failed"}), 502
+        try:
+            repo.record_did(did, did_address.lower(), ipfs_cid)
+            repo.add_audit_log(f"DID registered on-chain: {did} (CID {ipfs_cid})", "did")
+        except Exception as e:
+            print(f"[DB] Failed to record DID metadata: {e}")
+        publish_event({
+            "type": "did_created",
+            "did": did,
+            "controller": did_address.lower(),
+            "ipfsPointer": ipfs_cid,
+        })
         return jsonify({"status": "success", "did": did, "doc": did_doc, "ipfsPointer": ipfs_cid})
     except Exception:
         return jsonify({"status": "error", "message": "DID creation failed"}), 500
@@ -515,46 +573,68 @@ def credential_issue():
         return jsonify({"status": "error", "message": "Invalid holderDID"}), 400
     if requested_index is not None and (not _is_int(requested_index) or not (0 <= requested_index < 1000)):
         return jsonify({"status": "error", "message": "revocationIndex must be an integer in [0, 999]"}), 400
-    with state_lock:
-        global next_revocation_index
-        if requested_index is not None:
-            if requested_index in allocated_revocation_indices:
-                return jsonify({"status": "error", "message": "revocationIndex already assigned to another credential"}), 409
-            revocation_index = requested_index
-        else:
-            revocation_index = next_revocation_index
-            while revocation_index in allocated_revocation_indices:
-                revocation_index += 1
-            if revocation_index >= 1000:
-                return jsonify({"status": "error", "message": "Revocation list is full"}), 409
-        allocated_revocation_indices.add(revocation_index)
-        next_revocation_index = max(next_revocation_index, revocation_index + 1)
     if not isinstance(attachment_content, str) or len(attachment_content) > MAX_ATTACHMENT_LEN:
         return jsonify({"status": "error", "message": "attachmentContent invalid or too large"}), 400
     try:
         custom_attributes = validate_attributes(data.get("customAttributes", {}))
         if attachment_content:
-            ipfs_storage = IPFSStorage()
-            cid = ipfs_storage.add({"content": attachment_content})
+            attachment_storage = IPFSStorage(namespace="attachments")
+            cid = attachment_storage.add({"content": attachment_content})
             custom_attributes["attachmentCID"] = cid
         from Crypto.Hash import keccak
         group_id_hash = "0x" + keccak.new(digest_bits=256, data=b"dkg-group-1").digest().hex()
         list_id_hash = "0x" + keccak.new(digest_bits=256, data=b"revocation-list-1").digest().hex()
-        issuer = VCIssuer(issuer_did=f"did:ethr:{group_address}", group_id=group_id_hash, group_address=group_address)
-        res = run_helper(["init-revocation", list_id_hash])
-        if res.get("status") != "success":
-            return jsonify({"status": "error", "message": "Failed to initialize revocation status"}), 502
-        exp_date = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat().replace("+00:00", "Z")
-        vc = issuer.issue_credential(
-            credential_id=f"urn:uuid:{uuid.uuid4()}",
-            holder_did=holder_did,
-            attributes=custom_attributes,
-            status_list_id=list_id_hash,
-            status_index=int(revocation_index),
-            joint_private_key=group_private_key,
-            expiration_date=exp_date,
-        )
+
+        # Atomically reserve a revocation slot in the database (survives
+        # restarts and is shared across processes, unlike the old in-memory set).
+        try:
+            revocation_index = repo.allocate_revocation_index(list_id_hash, requested_index)
+        except repo.RevocationError as e:
+            return jsonify({"status": "error", "message": e.message}), e.status_code
+
+        try:
+            res = run_helper(["init-revocation", list_id_hash])
+            if res.get("status") != "success":
+                repo.release_revocation_allocation(list_id_hash, revocation_index)
+                return jsonify({"status": "error", "message": "Failed to initialize revocation status"}), 502
+            exp_date = (datetime.now(timezone.utc) + timedelta(days=365)).isoformat().replace("+00:00", "Z")
+            issuer = VCIssuer(issuer_did=f"did:ethr:{group_address}", group_id=group_id_hash, group_address=group_address)
+            vc = issuer.issue_credential(
+                credential_id=f"urn:uuid:{uuid.uuid4()}",
+                holder_did=holder_did,
+                attributes=custom_attributes,
+                status_list_id=list_id_hash,
+                status_index=int(revocation_index),
+                joint_private_key=group_private_key,
+                expiration_date=exp_date,
+            )
+        except Exception:
+            repo.release_revocation_allocation(list_id_hash, revocation_index)
+            raise
+
         save_dkg_state()
+        try:
+            subject = vc.get("credentialSubject") or {}
+            subject_hash = "0x" + get_eth_signed_message_hash(
+                json.dumps(subject, sort_keys=True).encode('utf-8')
+            ).hex()
+            portal_type = data.get("portalType")
+            if not isinstance(portal_type, str) or len(portal_type) > 64:
+                portal_type = None
+            repo.record_credential(vc, subject_hash, portal_type)
+            repo.add_audit_log(
+                f"Credential issued to {holder_did} at revocation index {revocation_index}",
+                "credential",
+            )
+        except Exception as e:
+            print(f"[DB] Failed to record credential metadata: {e}")
+        publish_event({
+            "type": "credential_issued",
+            "credentialId": vc.get("id"),
+            "holderDID": holder_did,
+            "revocationIndex": revocation_index,
+            "statusListId": list_id_hash,
+        })
         return jsonify({"status": "success", "vc": vc})
     except ValueError as e:
         return jsonify({"status": "error", "message": str(e)}), 400
@@ -565,28 +645,26 @@ def credential_issue():
 def credential_revoke():
     data = request.get_json(silent=True) or {}
     revocation_index = data.get("revocationIndex")
-    if requested_index is not None and (not _is_int(requested_index) or not (0 <= requested_index < 1000)):
+    if not _is_int(revocation_index) or not (0 <= revocation_index < 1000):
         return jsonify({"status": "error", "message": "revocationIndex must be an integer in [0, 999]"}), 400
-    with state_lock:
-        global next_revocation_index
-        if requested_index is not None:
-            if requested_index in allocated_revocation_indices:
-                return jsonify({"status": "error", "message": "revocationIndex already assigned to another credential"}), 409
-            revocation_index = requested_index
-        else:
-            revocation_index = next_revocation_index
-            while revocation_index in allocated_revocation_indices:
-                revocation_index += 1
-            if revocation_index >= 1000:
-                return jsonify({"status": "error", "message": "Revocation list is full"}), 409
-        allocated_revocation_indices.add(revocation_index)
-        next_revocation_index = max(next_revocation_index, revocation_index + 1)
     try:
         from Crypto.Hash import keccak
         list_id_hash = "0x" + keccak.new(digest_bits=256, data=b"revocation-list-1").digest().hex()
+        if not repo.is_revocation_allocated(list_id_hash, revocation_index):
+            return jsonify({"status": "error", "message": "No credential is assigned to that revocationIndex"}), 404
         res = run_helper(["set-revocation", list_id_hash, str(revocation_index), "true"])
         if res.get("status") != "success":
             return jsonify({"status": "error", "message": "On-chain revocation failed"}), 502
+        try:
+            repo.mark_revoked(list_id_hash, revocation_index)
+            repo.add_audit_log(f"Credential at revocation index {revocation_index} revoked on-chain", "revocation")
+        except Exception as e:
+            print(f"[DB] Failed to record revocation metadata: {e}")
+        publish_event({
+            "type": "credential_revoked",
+            "revocationIndex": revocation_index,
+            "statusListId": list_id_hash,
+        })
         return jsonify({"status": "success", "message": f"Credential at index {revocation_index} revoked."})
     except Exception:
         return jsonify({"status": "error", "message": "Revocation failed"}), 500
@@ -647,17 +725,17 @@ def proof_generate():
         json.dumps(subject, sort_keys=True).encode('utf-8')
     ).hex()
     nonce = "0x" + secrets.token_hex(32)
-    now = time.time()
-    with state_lock:
-        prune_pending_proofs(now)
-        pending_proofs[nonce] = {
-            "proofType": proof_type,
-            "holderDID": subject.get("id"),
-            "credentialHash": subject_hash,
-            "revocationListId": status["id"].lower(),
-            "revocationIndex": rev_index,
-            "expires": now + PROOF_SESSION_TTL,
-        }
+    session = {
+        "proofType": proof_type,
+        "holderDID": subject.get("id"),
+        "credentialHash": subject_hash,
+        "revocationListId": status["id"].lower(),
+        "revocationIndex": rev_index,
+    }
+    try:
+        proof_store.put(nonce, session, PROOF_SESSION_TTL)
+    except Exception:
+        return jsonify({"status": "error", "message": "Proof session store unavailable"}), 503
     return jsonify({
         "status": "success",
         "proof": prover_res.get("proof"),
@@ -699,28 +777,78 @@ def proof_verify():
     if not isinstance(nonce, str) or not re.fullmatch(r'0x[0-9a-fA-F]{64}', nonce):
         return jsonify({"status": "error", "message": "Malformed nonce"}), 400
 
-    now = time.time()
-    with state_lock:
-        session = pending_proofs.pop(nonce, None)
-    if session is None or session["expires"] <= now:
+    try:
+        session = proof_store.consume(nonce)
+    except Exception:
+        return jsonify({"status": "error", "message": "Proof session store unavailable"}), 503
+    if not isinstance(session, dict):
+        try:
+            repo.add_audit_log(
+                "Rejected proof verification: unknown, expired or already-used proof session",
+                "verification",
+            )
+        except Exception:
+            pass
         return jsonify({"status": "failed", "message": "Unknown, expired or already-used proof session"}), 400
-    if session["proofType"] != proof_type:
+    holder_did = session.get("holderDID")
+    credential_hash = session.get("credentialHash")
+
+    if session.get("proofType") != proof_type:
+        _record_verification_event(
+            proof_type=proof_type,
+            holder_did=str(holder_did or ""),
+            credential_hash=str(credential_hash or ""),
+            nonce=nonce,
+            success=False,
+            error="Proof type mismatch",
+            log_message=f"Rejected proof verification: proof type mismatch for nonce {nonce}",
+        )
         return jsonify({"status": "failed", "message": "Proof type mismatch"}), 400
-    holder_did = session["holderDID"]
     if not isinstance(holder_did, str) or not DID_RE.match(holder_did):
+        _record_verification_event(
+            proof_type=proof_type,
+            holder_did=str(holder_did or ""),
+            credential_hash=str(credential_hash or ""),
+            nonce=nonce,
+            success=False,
+            error="Invalid holder DID in credential",
+            log_message=f"Rejected proof verification: invalid holder DID for nonce {nonce}",
+        )
         return jsonify({"status": "failed", "message": "Invalid holder DID in credential"}), 400
 
     try:
         verify_res = run_helper([
             "verify-proof", str(proof_type),
             json.dumps(solidity_proof["a"]), json.dumps(solidity_proof["b"]), json.dumps(solidity_proof["c"]),
-            json.dumps(public_signals), holder_did, session["credentialHash"], nonce,
+            json.dumps(public_signals), holder_did, credential_hash, nonce,
             session["revocationListId"], str(session["revocationIndex"]),
         ])
     except Exception:
+        _record_verification_event(
+            proof_type=proof_type,
+            holder_did=holder_did,
+            credential_hash=str(credential_hash or ""),
+            nonce=nonce,
+            success=False,
+            error="Verification helper failed",
+            log_message=f"Proof verification error for nonce {nonce}",
+        )
         return jsonify({"status": "error", "message": "Verification failed"}), 500
     if verify_res.get("status") != "success":
-        return jsonify({"status": "failed", "message": verify_res.get("message", "Verification failed on-chain.")}), 200
+        message = verify_res.get("message") or "Verification failed on-chain."
+        _record_verification_event(
+            proof_type=proof_type,
+            holder_did=holder_did,
+            credential_hash=str(credential_hash or ""),
+            nonce=nonce,
+            success=False,
+            error=message,
+            log_message=(
+                f"On-chain Groth16 verification rejected for holder {holder_did} "
+                f"(proof type {proof_type}): {message}"
+            ),
+        )
+        return jsonify({"status": "failed", "message": message}), 200
 
     tx_hash = verify_res.get("txHash", "")
     gas_used = verify_res.get("gasUsed", "")
@@ -731,8 +859,17 @@ def proof_verify():
         f"- Holder DID authenticated against active registry\n"
         f"- Tx: {tx_hash} (block {block_number}, gas {gas_used})"
     )
-    with state_lock:
-        verification_logs.appendleft(log_msg)
+    _record_verification_event(
+        proof_type=proof_type,
+        holder_did=holder_did,
+        credential_hash=str(credential_hash or ""),
+        nonce=nonce,
+        tx_hash=tx_hash,
+        block_number=block_number,
+        gas_used=gas_used,
+        success=True,
+        log_message=log_msg,
+    )
     return jsonify({
         "status": "success",
         "txHash": tx_hash,
@@ -741,7 +878,60 @@ def proof_verify():
         "log": log_msg,
     })
 
-if __name__ == '__main__':
+def _record_verification_event(
+    *,
+    proof_type,
+    holder_did,
+    credential_hash,
+    nonce,
+    tx_hash=None,
+    block_number=None,
+    gas_used=None,
+    success,
+    error=None,
+    log_message=None,
+):
+    """Persist verification record + audit log and publish an async event."""
+    try:
+        repo.record_verification(
+            proof_type=proof_type,
+            holder_did=holder_did,
+            credential_hash=credential_hash,
+            nonce=nonce,
+            tx_hash=tx_hash,
+            block_number=block_number,
+            gas_used=gas_used,
+            success=success,
+            error=error,
+        )
+        if log_message:
+            repo.add_audit_log(log_message, "verification")
+    except Exception as e:
+        print(f"[DB] Failed to record verification result: {e}")
+    publish_event({
+        "type": "proof_verified",
+        "proofType": proof_type,
+        "holderDID": holder_did,
+        "credentialHash": credential_hash,
+        "nonce": nonce,
+        "txHash": tx_hash,
+        "blockNumber": block_number,
+        "gasUsed": gas_used,
+        "success": bool(success),
+        "error": error,
+    })
+
+def bootstrap():
+    """Initialise external storage and load persisted state on import.
+
+    Runs for both `python zk/verification_server.py` and gunicorn imports.
+    """
+    init_db(create_tables=DB_AUTO_CREATE)
+    init_object_store()
     check_and_deploy()
     load_dkg_state()
+
+bootstrap()
+
+if __name__ == '__main__':
     app.run(host=HOST, port=PORT, debug=False)
