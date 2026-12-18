@@ -1,33 +1,57 @@
-version: '3.8'
-
+# Local development / demo stack. Production should use a reverse proxy with TLS,
+# a managed database, secrets manager and a KMS/HSM-backed signer.
 services:
   hardhat:
     build: .
-    command: npx hardhat node --hostname 0.0.0.0
+    command: sh -c "npx hardhat compile && npx hardhat node --hostname 0.0.0.0"
     ports:
       - "8545:8545"
     volumes:
       - .:/app
       - /app/node_modules
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8545',{method:'POST',headers:{'content-type':'application/json'},body:JSON.stringify({jsonrpc:'2.0',id:1,method:'eth_chainId',params:[]})}).then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 3s
+      timeout: 3s
+      retries: 30
 
   dkg-service:
     build: .
-    command: python3 zk/verification_server.py
+    command: gunicorn --bind 0.0.0.0:5000 --workers 1 --threads 8 --timeout 180 zk.verification_server:app
+    env_file:
+      - .env
+    environment:
+      HOST: 0.0.0.0
+      PORT: 5000
+      AUTO_DEPLOY: "1"
     ports:
       - "5000:5000"
     depends_on:
-      - hardhat
+      hardhat:
+        condition: service_healthy
     volumes:
       - .:/app
       - /app/node_modules
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
 
   frontend:
     build: .
-    command: npm run dev -- --host 0.0.0.0
+    working_dir: /app
+    command: sh -c "npm --prefix frontend ci --no-audit --no-fund && npm --prefix frontend run dev -- --host 0.0.0.0 --port 5173"
+    env_file:
+      - .env
+    environment:
+      VITE_API_TARGET: http://dkg-service:5000
     ports:
       - "5173:5173"
     depends_on:
-      - dkg-service
+      dkg-service:
+        condition: service_healthy
     volumes:
       - .:/app
       - /app/node_modules
+      - /app/frontend/node_modules

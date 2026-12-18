@@ -271,7 +271,7 @@ const megaMenus: Record<Tab, { cols: { title: string; items: { icon: React.React
         { icon: <CheckCircle2 size={15} />, label: 'Resolve DID', desc: 'Fetch and decode JSON-LD documents' },
       ]},
       { title: 'Storage', items: [
-        { icon: <Layers size={15} />, label: 'IPFS Metadata', desc: 'Immutable CID anchoring via mock IPFS' },
+        { icon: <Layers size={15} />, label: 'Local Metadata Store', desc: 'Content-addressed CID anchoring (local mock IPFS)' },
         { icon: <Network size={15} />, label: 'On-Chain Registry', desc: 'Solidity DID registry at L2 contract' },
       ]},
       { title: 'Standards', items: [
@@ -592,27 +592,6 @@ const roles: { key: Role; title: string; subtitle: string; description: string; 
   { key: 'retail', title: 'Commerce Portal', subtitle: 'Retail', description: 'Issue VIP memberships and receipts.', tabs: ['DID Registry', 'Issuer Dashboard'], accent: '#ec4899', icon: <ShoppingBag size={28} /> },
 ];
 
-/* Hardcoded credentials — replace with real auth in production */
-const CREDENTIALS: Record<Role, { username: string; password: string }> = {
-  admin:   { username: 'admin',   password: 'sv-admin-2026'   },
-  holder:  { username: 'holder',  password: 'sv-holder-2026'  },
-  verifier:{ username: 'verifier',password: 'sv-verifier-2026'},
-  edu:     { username: 'edu',     password: 'sv-issuer-2026' },
-  med:     { username: 'med',     password: 'sv-issuer-2026' },
-  finance: { username: 'finance', password: 'sv-issuer-2026' },
-  gov:     { username: 'gov',     password: 'sv-issuer-2026' },
-  hr:      { username: 'hr',      password: 'sv-issuer-2026' },
-  realestate: { username: 'realestate', password: 'sv-issuer-2026' },
-  travel:  { username: 'travel',  password: 'sv-issuer-2026' },
-  insurance: { username: 'insurance', password: 'sv-issuer-2026' },
-  web3:    { username: 'web3',    password: 'sv-issuer-2026' },
-  telecom: { username: 'telecom', password: 'sv-issuer-2026' },
-  gaming:  { username: 'gaming',  password: 'sv-issuer-2026' },
-  legal:   { username: 'legal',   password: 'sv-issuer-2026' },
-  retail:  { username: 'retail',  password: 'sv-issuer-2026' },
-};
-
-
 /* ─────────────────────────────────────────
    CHECKOUT FLOW
 ───────────────────────────────────────── */
@@ -620,14 +599,8 @@ function CheckoutFlow({ plan, onComplete, onCancel }: { plan: {name: string, pri
   const [step, setStep] = useState<'details' | 'processing' | 'success'>('details');
 
   const handlePay = () => {
-    setStep('processing');
-    setTimeout(() => setStep('success'), 2000);
-  };
-
-  const getAuthCode = () => {
-    if (plan.role === 'issuer') return 'sv-issuer-2026';
-    if (plan.role === 'verifier') return 'sv-verifier-2026';
-    return 'sv-holder-2026';
+    // Real billing must be performed server-side (e.g. Stripe Checkout + webhook).
+    alert('Billing is not enabled in this build. Configure a payment provider on the server first.');
   };
 
   return (
@@ -637,29 +610,10 @@ function CheckoutFlow({ plan, onComplete, onCancel }: { plan: {name: string, pri
         {step === 'details' && (
           <>
             <h2 style={{ fontSize: '1.8rem', marginBottom: 10, color: 'var(--text-primary)' }}>Checkout</h2>
-            <p style={{ color: 'var(--text-secondary)', marginBottom: 30 }}>You are purchasing the <strong>{plan.name}</strong> for ${plan.price}/mo.</p>
-            
-            <div style={{ marginBottom: 20 }}>
-              <label style={{ display: 'block', color: 'var(--text-secondary)', marginBottom: 5 }}>Name on Card</label>
-              <input type="text" className="p-input" defaultValue="Satoshi Nakamoto" style={{ width: '100%' }} />
-            </div>
-            <div style={{ marginBottom: 20 }}>
-              <label style={{ display: 'block', color: 'var(--text-secondary)', marginBottom: 5 }}>Card Number</label>
-              <input type="text" className="p-input" defaultValue="**** **** **** 4242" style={{ width: '100%' }} />
-            </div>
-            <div style={{ display: 'flex', gap: 10, marginBottom: 30 }}>
-              <div style={{ flex: 1 }}>
-                <label style={{ display: 'block', color: 'var(--text-secondary)', marginBottom: 5 }}>Expiry</label>
-                <input type="text" className="p-input" defaultValue="12/28" style={{ width: '100%' }} />
-              </div>
-              <div style={{ flex: 1 }}>
-                <label style={{ display: 'block', color: 'var(--text-secondary)', marginBottom: 5 }}>CVC</label>
-                <input type="text" className="p-input" defaultValue="***" style={{ width: '100%' }} />
-              </div>
-            </div>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: 30 }}>Choose a plan and configure billing on the server (Stripe Checkout recommended). No card data is collected by this frontend.</p>
             
             <div style={{ display: 'flex', gap: 10 }}>
-              <button className="btn btn-primary" style={{ flex: 1 }} onClick={handlePay}>Pay Securely</button>
+              <button className="btn btn-primary" style={{ flex: 1 }} onClick={handlePay}>Configure Billing</button>
               <button className="btn" style={{ background: 'transparent', color: 'var(--text-secondary)' }} onClick={onCancel}>Cancel</button>
             </div>
           </>
@@ -674,13 +628,8 @@ function CheckoutFlow({ plan, onComplete, onCancel }: { plan: {name: string, pri
           <div style={{ textAlign: 'center' }}>
             <div style={{ color: '#10b981', marginBottom: 20 }}><CheckCircle size={60} /></div>
             <h2 style={{ fontSize: '1.8rem', marginBottom: 10, color: 'var(--text-primary)' }}>Payment Successful!</h2>
-            <p style={{ color: 'var(--text-secondary)', marginBottom: 30 }}>Your subscription is active. Please save your authorization code below.</p>
+            <p style={{ color: 'var(--text-secondary)', marginBottom: 30 }}>Billing is configured on the server. No authorization code is generated in the browser.</p>
             
-            <div style={{ background: 'rgba(0,0,0,0.2)', padding: 20, borderRadius: 10, border: '1px solid var(--border)', marginBottom: 30 }}>
-              <p style={{ fontSize: '0.9rem', color: 'var(--text-secondary)', marginBottom: 10 }}>Your Auth Code:</p>
-              <p style={{ fontSize: '1.5rem', fontWeight: 'bold', color: 'var(--accent-primary)', letterSpacing: 2 }}>{getAuthCode()}</p>
-            </div>
-
             <button className="btn btn-primary" style={{ width: '100%' }} onClick={() => {
               alert('Downloading Software Installer...');
               onComplete();
@@ -712,7 +661,7 @@ function LandingPage({ onBypass, onSelectPlan }: { onBypass: () => void, onSelec
           </h1>
         </div>
         <p style={{ position: 'relative', zIndex: 10, fontSize: '1.2rem', color: '#ffffff', marginBottom: 60, lineHeight: 1.6, textShadow: '0 2px 6px rgba(0,0,0,0.9)' }}>
-          The enterprise-grade zero-knowledge identity software suite. Run your own threshold node, issue privacy-preserving credentials, or verify proofs locally.
+          A local zero-knowledge identity demo. Simulated threshold DKG, verifiable credentials, and on-chain Groth16 proofs.
         </p>
 
         <div style={{ position: 'relative', zIndex: 10, display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 20, justifyContent: 'center', marginBottom: 60 }}>
@@ -835,24 +784,17 @@ function IssuerFlow({ onSelect, onBack }: { onSelect: (r: Role) => void, onBack:
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!orgName || !orgId) {
-      setError('Organization Name and ID are required.');
+    if (!orgName || !orgId || !subCode) {
+      setError('Organization Name, ID and subscription code are required.');
       return;
     }
-    
-    // MetaMask Authentication (Simulated if not installed for testing)
     if (!(window as any).ethereum) {
-      console.warn("MetaMask not installed, proceeding with simulated wallet for testing.");
-      if (selectedOrg) onSelect(selectedOrg);
+      setError('MetaMask (or another EIP-1193 wallet) is required to authenticate.');
       return;
     }
-
     try {
       const accounts = await (window as any).ethereum.request({ method: 'eth_requestAccounts' });
       if (accounts.length > 0) {
-        console.log("Connected wallet:", accounts[0]);
-        // Set the issuer's DID based on their MetaMask wallet address
-        // Ideally we'd store this in state, but for now we just proceed
         if (selectedOrg) onSelect(selectedOrg);
       } else {
         setError('No accounts found. Please connect your wallet.');
@@ -1023,7 +965,7 @@ export default function App() {
       updated: "2026-06-21T16:00:00Z"
     }
   });
-  const [newDIDAddress, setNewDIDAddress] = useState("0x70997970C51812dc3A010C7d01b50e0d17dc79C8");
+  const [newDIDAddress, setNewDIDAddress] = useState("0xf39Fd6e51aad88F6F4ce6aB8827279cffFb92266");
   const [newDIDPublicKey, setNewDIDPublicKey] = useState("0x04f9c46c9bde8029eb7a255ea7929441c53f294766c29f9374f9ef09d499cc9d6aa");
   const [resolveDIDInput, setResolveDIDInput] = useState("did:ethr:0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266");
   const [resolvedDoc, setResolvedDoc] = useState<DIDDoc | null>(null);
@@ -1334,7 +1276,7 @@ export default function App() {
 
         <div className="nav-status">
           <div className="nav-status-dot" />
-          <span>Arbitrum L2 · 31337</span>
+          <span>EVM · 31337</span>
           <div style={{
             display: 'flex', alignItems: 'center', gap: 6,
             padding: '4px 12px', borderRadius: 20,
@@ -1421,7 +1363,7 @@ export default function App() {
                       mono: true, badge: groupAddress ? 'LIVE' : 'PENDING'
                     },
                     { label: 'Registered DIDs', sub: 'W3C compliant identities', value: Object.keys(registeredDIDs).length.toString(), badge: 'ON-CHAIN' },
-                    { label: 'Verification Cost', sub: 'Optimized UUPS proxy', value: '89,772', unit: 'gas', badge: 'L2' },
+                    { label: 'Verification Cost', sub: 'Read from transaction receipts', value: '—', unit: '', badge: 'LIVE' },
                   ].map((m, i) => (
                     <TiltCard key={i} className="p-card">
                       <div className="metric-label">{m.label}</div>
@@ -1444,30 +1386,13 @@ export default function App() {
                         On-Chain Verification Cost
                       </h3>
                       <p style={{ color: 'var(--text-secondary)', fontSize: '0.92rem', lineHeight: 1.7, marginBottom: 28 }}>
-                        SovereignVault routes all verification through Arbitrum L2 rollups, reducing Groth16 pairing costs from $8+ on Ethereum mainnet to fractions of a cent via UUPS proxy optimization.
+                        Every verification is executed against the configured EVM RPC endpoint and its real receipt data is returned. Deploy to an L2 and publish measured benchmarks before quoting cost savings.
                       </p>
-                      <div style={{ display: 'flex', gap: 32 }}>
-                        {[['L1 Gas', '30 Gwei', 'var(--text-secondary)'], ['L2 Gas', '0.1 Gwei', 'var(--accent-lava)'], ['Saved', '99.67%', 'var(--accent-gold)']].map(([k, v, c]) => (
-                          <div key={k}>
-                            <div style={{ fontSize: '0.72rem', fontWeight: 700, letterSpacing: 1, textTransform: 'uppercase', color: 'var(--text-primary)', marginBottom: 4 }}>{k}</div>
-                            <div style={{ fontSize: '1.1rem', fontWeight: 700, color: c }}>{v}</div>
-                          </div>
-                        ))}
-                      </div>
                     </div>
                     <div>
-                      {[{ label: 'Ethereum L1', value: '$8.08', cls: 'l1', width: '100%' },
-                        { label: 'SovereignVault L2', value: '$0.027', cls: 'l2', width: '3.4%' }].map(b => (
-                        <div key={b.cls} className="thermo-row">
-                          <div className="thermo-label">
-                            <span style={{ fontWeight: 500 }}>{b.label}</span>
-                            <span style={{ color: b.cls === 'l1' ? '#ef4444' : 'var(--accent-gold)', fontWeight: 700 }}>{b.value}</span>
-                          </div>
-                          <div className="thermo-track">
-                            <div className={`thermo-fill ${b.cls}`} style={{ width: b.width }} />
-                          </div>
-                        </div>
-                      ))}
+                      <p style={{ color: 'var(--text-secondary)', fontSize: '0.9rem', lineHeight: 1.7 }}>
+                        No hardcoded gas or fee estimates are shown. Use the Verification Logs below for actual transaction hashes and gas usage.
+                      </p>
                     </div>
                   </div>
                 </TiltCard>
@@ -1494,7 +1419,7 @@ export default function App() {
               <div>
                 <h1 className="page-title">Distributed Key Generation</h1>
                 <p className="page-subtitle">
-                  Pedersen (t,n) threshold ceremony across 5 autonomous issuer nodes. Generates a joint group key without any single party holding the full secret.
+                  Local simulation of a Pedersen (t,n) threshold ceremony across 5 participant objects. For production, run the protocol between independent, authenticated nodes (or use an audited threshold-ECDSA library).
                 </p>
 
                 <div className="grid-2-1" style={{ alignItems: 'start' }}>
@@ -1900,7 +1825,7 @@ export default function App() {
                             )}
                             {userVC.credentialSubject.attachmentCID && (
                               <div style={{ marginTop: 12 }}>
-                                <button className="btn btn-secondary" style={{ width: '100%', padding: '6px' }} onClick={() => alert(`Simulating IPFS fetch for CID: ${userVC.credentialSubject.attachmentCID}`)}>
+                                <button className="btn btn-secondary" style={{ width: '100%', padding: '6px' }} onClick={() => alert(`Local mock IPFS metadata lookup (demo) for CID: ${userVC.credentialSubject.attachmentCID}`)}>
                                   <Activity size={14} style={{ marginRight: 6 }} /> View Attached File
                                 </button>
                               </div>

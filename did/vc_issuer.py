@@ -11,11 +11,14 @@ class VCIssuer:
         self.group_address = group_address
 
     def build_credential_subject(self, holder_did: str, attributes: dict) -> dict:
-        """Create the subject fields containing private attributes"""
+        """Create the subject fields; reserved keys such as 'id' cannot be overridden."""
         subject = {
             "id": holder_did
         }
-        subject.update(attributes)
+        for key, value in attributes.items():
+            if key in ("id", "__proto__", "constructor", "prototype"):
+                continue
+            subject[key] = value
         return subject
 
     def create_unsigned_vc(self, credential_id: str, subject: dict, status_list_id: str, status_index: int, expiration_date: str = None) -> dict:

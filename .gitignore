@@ -55,5 +55,7 @@ Thumbs.db
 # Project specific
 deployed_addresses.json
 dkg_state.json
+dkg_state.enc.json*
 .ipfs_mock/
 bin/
+*.tmp

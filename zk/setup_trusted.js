@@ -1,6 +1,8 @@
 const { execSync } = require("child_process");
+const crypto = require("crypto");
 const fs = require("fs");
 const path = require("path");
+const circomBin = process.env.CIRCOM_BIN || "circom";
 
 function log(msg) {
   console.log(`[TRUSTED SETUP] ${msg}`);
@@ -22,22 +24,21 @@ async function main() {
   // 1. Check/Generate Powers of Tau (pot12)
   if (!fs.existsSync(ptauPath)) {
     log("Powers of Tau file not found. Generating a new one locally (size 12)...");
+    log("WARNING: for production use a verified public Powers-of-Tau and a multi-party ceremony.");
     
-    // snarkjs powersoftau new bn128 12 pot12_0000.ptau
+    const entropy1 = process.env.CEREMONY_ENTROPY_1 || crypto.randomBytes(32).toString("hex");
+    const entropy2 = process.env.CEREMONY_ENTROPY_2 || crypto.randomBytes(32).toString("hex");
     run(`npx snarkjs powersoftau new bn128 12 "${tempPtau0}"`);
-    
-    // snarkjs powersoftau contribute pot12_0000.ptau pot12_0001.ptau
-    run(`npx snarkjs powersoftau contribute "${tempPtau0}" "${tempPtau1}" --name="SovereignVault Contributor" -v -e="randomentropystring"`);
-    
-    // snarkjs powersoftau prepare phase2 pot12_0001.ptau pot12_final.ptau
-    run(`npx snarkjs powersoftau prepare phase2 "${tempPtau1}" "${ptauPath}" -v`);
-    
-    // Clean up temp ptau files
+    run(`npx snarkjs powersoftau contribute "${tempPtau0}" "${tempPtau1}" --name="Contributor 1" -v -e="${entropy1}"`);
+    run(`npx snarkjs powersoftau contribute "${tempPtau1}" "${tempPtau0}" --name="Contributor 2" -v -e="${entropy2}"`);
+    run(`npx snarkjs powersoftau prepare phase2 "${tempPtau0}" "${ptauPath}" -v`);
+    run(`npx snarkjs powersoftau verify "${ptauPath}"`);
     fs.unlinkSync(tempPtau0);
     fs.unlinkSync(tempPtau1);
-    log("Powers of Tau generation complete.");
+    log("Powers of Tau generation complete. Publish the contribution transcript hashes.");
   } else {
-    log("Powers of Tau file found. Skipping generation.");
+    log("Powers of Tau file found. Verifying...");
+    run(`npx snarkjs powersoftau verify "${ptauPath}"`);
   }
 
   const circuits = [
@@ -60,17 +61,19 @@ async function main() {
     // Compile circuit if needed
     if (!fs.existsSync(r1csFile)) {
       log(`Compiling ${c.name}.circom...`);
-      run(`"${path.join(rootDir, "bin", "circom.exe")}" "${circomFile}" --r1cs --wasm --sym --output "${circuitsDir}"`);
+      run(`${circomBin} "${circomFile}" --r1cs --wasm --sym --output "${circuitsDir}"`);
     }
 
     // Run Groth16 Setup
     log(`Running groth16 setup for ${c.name}...`);
     run(`npx snarkjs groth16 setup "${r1csFile}" "${ptauPath}" "${zkey0}"`);
 
-    // Contribute to zkey
+    // Contribute fresh CSPRNG entropy (repeat with independent parties for production)
     log(`Contributing to zkey for ${c.name}...`);
-    run(`npx snarkjs zkey contribute "${zkey0}" "${zkeyFinal}" --name="SovereignVault Prover Contributor" -v -e="circuitentropystring"`);
-
+    const zkeyEntropy = process.env.CEREMONY_ENTROPY_3 || crypto.randomBytes(32).toString("hex");
+    run(`npx snarkjs zkey contribute "${zkey0}" "${zkeyFinal}" --name="Contributor" -v -e="${zkeyEntropy}"`);
+    run(`npx snarkjs zkey verify "${r1csFile}" "${ptauPath}" "${zkeyFinal}"`);
+    
     // Export verification key
     log(`Exporting verification key for ${c.name}...`);
     run(`npx snarkjs zkey export verificationkey "${zkeyFinal}" "${vkeyJson}"`);

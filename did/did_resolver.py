@@ -57,35 +57,26 @@ class DIDResolver:
                 response = requests.post(self.rpc_url, json=payload, timeout=2)
                 if response.status_code == 200:
                     res_json = response.json()
-                    if "result" in res_json and res_json["result"] != "0x":
-                        result_hex = res_json["result"].replace("0x", "")
-                        
-                        # Parse return parameters:
-                        # 0-32: controller address
-                        controller_addr = "0x" + result_hex[24:64]
-                        
-                        # 32-64: offset for publicKey bytes
-                        # 64-96: offset for ipfsPointer string
-                        # 96-128: updated timestamp
-                        
-                        # Let's decode the ipfsPointer offset to fetch it
-                        # Since hex decoding is complex, we can find the IPFS pointer 
-                        # by scanning for Qm... ASCII in the hex!
-                        # This is a very robust shortcut for parsing dynamic strings:
-                        # Qm... starts with Qm (0x516d)
-                        bytes_data = bytes.fromhex(result_hex)
-                        qm_idx = bytes_data.find(b"Qm")
-                        if qm_idx != -1:
-                            # Read until padding (0x00) or end
-                            pointer_bytes = bytearray()
-                            for b in bytes_data[qm_idx:]:
-                                if b == 0:
-                                    break
-                                pointer_bytes.append(b)
-                            ipfs_ptr = pointer_bytes.decode('utf-8')
-                            
-                            # Read document from IPFS
-                            return self.ipfs.cat(ipfs_ptr)
+                    result = res_json.get("result")
+                    if isinstance(result, str) and result.startswith("0x") and len(result) > 2:
+                        # Strict ABI decode of (address, bytes publicKey, string ipfsPointer, uint256 updated)
+                        raw = bytes.fromhex(result[2:])
+                        if len(raw) < 128:
+                            raise ValueError("Malformed DIDRegistry return data")
+                        words = [int.from_bytes(raw[i * 32:(i + 1) * 32], "big") for i in range(4)]
+                        # words[0]=controller, words[1]=offset(publicKey), words[2]=offset(ipfsPointer), words[3]=updated
+                        def _read_bytes(offset: int) -> bytes:
+                            if offset < 0 or offset + 32 > len(raw):
+                                raise ValueError("ABI offset out of bounds")
+                            length = int.from_bytes(raw[offset:offset + 32], "big")
+                            start = offset + 32
+                            if length > len(raw) - start:
+                                raise ValueError("ABI length out of bounds")
+                            return raw[start:start + length]
+                        ipfs_ptr = _read_bytes(words[2]).decode("utf-8")
+                        if not ipfs_ptr:
+                            raise FileNotFoundError("DID has no metadata document")
+                        return self.ipfs.cat(ipfs_ptr)
             except Exception as e:
                 pass
 

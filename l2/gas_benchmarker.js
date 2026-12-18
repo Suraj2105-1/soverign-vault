@@ -46,7 +46,7 @@ async function main() {
   const zkVerifier = ZKCredentialVerifier.attach(await zkProxy.getAddress());
 
   // Configure verifiers
-  await zkVerifier.updateVerifiers(ageVerifierAddr, ethers.ZeroAddress, ethers.ZeroAddress);
+  await zkVerifier.updateVerifiers(ageVerifierAddr, ageVerifierAddr, ageVerifierAddr, ageVerifierAddr);
 
   // Setup state
   await didRegistry.connect(holder).createDID(holder.address, ethers.toUtf8Bytes("pubkey"), "");
@@ -64,7 +64,12 @@ async function main() {
   const MockVerifier = await ethers.getContractFactory("MockVerifier");
   const mockAgeVerifier = await MockVerifier.deploy();
   await mockAgeVerifier.waitForDeployment();
-  await zkVerifier.updateVerifiers(await mockAgeVerifier.getAddress(), ethers.ZeroAddress, ethers.ZeroAddress);
+  await zkVerifier.updateVerifiers(
+    await mockAgeVerifier.getAddress(),
+    await mockAgeVerifier.getAddress(),
+    await mockAgeVerifier.getAddress(),
+    await mockAgeVerifier.getAddress()
+  );
 
   const credentialHash = ethers.keccak256(ethers.toUtf8Bytes("credential"));
   const nonce = ethers.keccak256(ethers.toUtf8Bytes("nonce-bench"));
@@ -72,7 +77,7 @@ async function main() {
   const a = [0, 0];
   const b = [[0, 0], [0, 0]];
   const c = [0, 0];
-  const publicSignals = [1];
+  const publicSignals = [1, 18, 150];
 
   const tx = await zkVerifier.verifyCredentialProof(
     0, // AgeRange

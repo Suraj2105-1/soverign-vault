@@ -1,0 +1,17 @@
+node_modules
+frontend/node_modules
+frontend/dist
+artifacts
+cache
+coverage
+.git
+.env
+.env.*
+!.env.example
+.ipfs_mock
+dkg_state.json
+dkg_state.enc.json
+deployed_addresses.json
+*.log
+__pycache__
+.pytest_cache

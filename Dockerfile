@@ -1,27 +1,19 @@
-FROM node:22-bullseye
+FROM node:22-bookworm-slim
 
-# Install Python and build dependencies
-RUN apt-get update && apt-get install -y \
-    python3 \
-    python3-pip \
-    python3-dev \
+# Python for the backend (DKG / verification service)
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    python3 python3-pip python3-dev build-essential \
     && rm -rf /var/lib/apt/lists/*
 
-# Set working directory
 WORKDIR /app
 
-# Copy dependency files
 COPY package.json package-lock.json* requirements.txt ./
+RUN npm ci --no-audit --no-fund \
+    && pip3 install --no-cache-dir --break-system-packages -r requirements.txt
 
-# Install npm and pip packages
-RUN npm install
-RUN pip3 install --no-cache-dir -r requirements.txt
-
-# Copy the rest of the project
 COPY . .
+RUN chown -R node:node /app
+USER node
 
-# Expose ports: 8545 (hardhat), 5000 (dkg server), 5173 (Vite dev server)
 EXPOSE 8545 5000 5173
-
-# Run local Hardhat node by default (can be overridden by services)
 CMD ["npx", "hardhat", "node"]

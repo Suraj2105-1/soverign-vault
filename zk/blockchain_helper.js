@@ -24,10 +24,13 @@ function getArtifact(contractName) {
 }
 
 async function getWallet() {
-    const provider = new ethers.JsonRpcProvider("http://127.0.0.1:8545");
-    // Standard Hardhat private key for Account #0
-    const wallet = new ethers.Wallet("0xac0974bec39a17e36ba4a6b4d238ff944bacb478cbed5efcae784d7bf4f2ff80", provider);
-    return wallet;
+    const rpcUrl = process.env.RPC_URL || "http://127.0.0.1:8545";
+    const privateKey = process.env.SIGNER_KEY;
+    if (!privateKey) {
+        throw new Error("SIGNER_KEY environment variable is required");
+    }
+    const provider = new ethers.JsonRpcProvider(rpcUrl);
+    return new ethers.Wallet(privateKey, provider);
 }
 
 async function deploy() {
@@ -134,8 +137,24 @@ async function registerGroup(groupId, groupAddress) {
     console.log(JSON.stringify({ status: "success", txHash: receipt.hash }));
 }
 
+async function health() {
+    const wallet = await getWallet();
+    const chainId = (await wallet.provider.getNetwork()).chainId;
+    let proxyCode = "0x";
+    if (fs.existsSync(DEPLOYED_ADDRESSES_PATH)) {
+        const addresses = JSON.parse(fs.readFileSync(DEPLOYED_ADDRESSES_PATH, 'utf8'));
+        if (addresses.zkCredentialVerifierProxy) {
+            proxyCode = await wallet.provider.getCode(addresses.zkCredentialVerifierProxy);
+        }
+    }
+    console.log(JSON.stringify({ status: "success", chainId: Number(chainId), hasDeployment: proxyCode !== "0x" }));
+}
+
 async function registerDid(didAddress, pubKeyHex, ipfsPointer) {
     const wallet = await getWallet();
+    if (didAddress.toLowerCase() !== wallet.address.toLowerCase()) {
+        throw new Error("DID must be registered by its own address (did == signer)");
+    }
     const addresses = JSON.parse(fs.readFileSync(DEPLOYED_ADDRESSES_PATH, 'utf8'));
     const didRegistryArt = getArtifact('DIDRegistry');
     const didRegistry = new ethers.Contract(addresses.didRegistry, didRegistryArt.abi, wallet);
@@ -151,6 +170,24 @@ async function registerDid(didAddress, pubKeyHex, ipfsPointer) {
     }
     const receipt = await tx.wait();
     console.log(JSON.stringify({ status: "success", txHash: receipt.hash }));
+}
+
+async function initRevocation(listId) {
+    const wallet = await getWallet();
+    const addresses = JSON.parse(fs.readFileSync(DEPLOYED_ADDRESSES_PATH, 'utf8'));
+    const revocationRegistryArt = getArtifact('RevocationRegistry');
+    const revocationRegistry = new ethers.Contract(addresses.revocationRegistry, revocationRegistryArt.abi, wallet);
+    let exists = true;
+    try {
+        await revocationRegistry.getStatusListDetails(listId);
+    } catch (e) {
+        exists = false;
+    }
+    if (!exists) {
+        const tx = await revocationRegistry.createStatusList(listId, 1000, "SovereignVault Revocation List");
+        await tx.wait();
+    }
+    console.log(JSON.stringify({ status: "success" }));
 }
 
 async function setRevocation(listId, index, status) {
@@ -223,10 +260,14 @@ async function main() {
     try {
         if (cmd === 'deploy') {
             await deploy();
+        } else if (cmd === 'health') {
+            await health();
         } else if (cmd === 'register-group') {
             await registerGroup(args[1], args[2]);
         } else if (cmd === 'register-did') {
             await registerDid(args[1], args[2], args[3]);
+        } else if (cmd === 'init-revocation') {
+            await initRevocation(args[1]);
         } else if (cmd === 'set-revocation') {
             await setRevocation(args[1], parseInt(args[2], 10), args[3] === 'true');
         } else if (cmd === 'verify-proof') {

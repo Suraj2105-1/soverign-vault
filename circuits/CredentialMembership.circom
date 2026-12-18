@@ -34,6 +34,8 @@ template CredentialMembership(levels) {
     signal right[levels];
     
     for (var i = 0; i < levels; i++) {
+        // pathIndices must be strictly boolean (0 or 1)
+        pathIndices[i] * (pathIndices[i] - 1) === 0;
         poseidon[i] = Poseidon(2);
 
         // Selection logic:

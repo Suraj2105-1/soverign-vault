@@ -1,11 +1,12 @@
 const { expect } = require("chai");
+const { anyValue } = require("@nomicfoundation/hardhat-chai-matchers/withArgs");
 const { ethers } = require("hardhat");
 
 describe("SovereignVault Smart Contracts", function () {
   let owner, issuer, holder, user;
   let didRegistry, revocationRegistry, thresholdSigner;
   let zkVerifierImpl, zkVerifierProxy, zkVerifier;
-  let mockVerifierAge, mockVerifierIncome, mockVerifierMembership;
+  let mockVerifierAge, mockVerifierIncome, mockVerifierMembership, mockVerifierCredit;
 
   beforeEach(async function () {
     [owner, issuer, holder, user] = await ethers.getSigners();
@@ -34,6 +35,9 @@ describe("SovereignVault Smart Contracts", function () {
     mockVerifierMembership = await MockVerifier.deploy();
     await mockVerifierMembership.waitForDeployment();
 
+    mockVerifierCredit = await MockVerifier.deploy();
+    await mockVerifierCredit.waitForDeployment();
+
     // 3. Deploy ZKCredentialVerifier implementation
     const ZKCredentialVerifier = await ethers.getContractFactory("ZKCredentialVerifier");
     zkVerifierImpl = await ZKCredentialVerifier.deploy();
@@ -60,7 +64,8 @@ describe("SovereignVault Smart Contracts", function () {
     await zkVerifier.updateVerifiers(
       await mockVerifierAge.getAddress(),
       await mockVerifierIncome.getAddress(),
-      await mockVerifierMembership.getAddress()
+      await mockVerifierMembership.getAddress(),
+      await mockVerifierCredit.getAddress()
     );
   });
 
@@ -88,19 +93,35 @@ describe("SovereignVault Smart Contracts", function () {
         didRegistry.connect(holder).createDID(holder.address, pubKey, "")
       ).to.be.revertedWith("DIDRegistry: DID already exists");
     });
+
+    it("Should prevent squatting / registering someone else's DID", async function () {
+      const pubKey = ethers.toUtf8Bytes("key");
+      await expect(
+        didRegistry.connect(user).createDID(holder.address, pubKey, "")
+      ).to.be.revertedWith("DIDRegistry: DID must register itself");
+    });
+
+    it("Should keep a tombstone after revocation", async function () {
+      const pubKey = ethers.toUtf8Bytes("key");
+      await didRegistry.connect(holder).createDID(holder.address, pubKey, "");
+      await didRegistry.connect(holder).revokeDID(holder.address);
+      await expect(
+        didRegistry.connect(holder).createDID(holder.address, pubKey, "")
+      ).to.be.revertedWith("DIDRegistry: DID is revoked");
+    });
   });
 
   describe("RevocationRegistry", function () {
     const listId = ethers.keccak256(ethers.toUtf8Bytes("revocation-list-1"));
 
     beforeEach(async function () {
-      await revocationRegistry.connect(issuer).createStatusList(listId, 1000, "Active list");
+      await revocationRegistry.connect(owner).createStatusList(listId, 1000, "Active list");
     });
 
     it("Should set and get revocation status correctly", async function () {
       expect(await revocationRegistry.getStatus(listId, 42)).to.be.false;
 
-      await expect(revocationRegistry.connect(issuer).setStatus(listId, 42, true))
+      await expect(revocationRegistry.connect(owner).setStatus(listId, 42, true))
         .to.emit(revocationRegistry, "StatusUpdated")
         .withArgs(listId, 42, true);
 
@@ -109,7 +130,7 @@ describe("SovereignVault Smart Contracts", function () {
 
     it("Should fail if out of bounds", async function () {
       await expect(
-        revocationRegistry.connect(issuer).setStatus(listId, 2000, true)
+        revocationRegistry.connect(owner).setStatus(listId, 2000, true)
       ).to.be.revertedWith("RevocationRegistry: index out of bounds");
     });
 
@@ -117,6 +138,13 @@ describe("SovereignVault Smart Contracts", function () {
       await expect(
         revocationRegistry.connect(user).setStatus(listId, 42, true)
       ).to.be.revertedWith("RevocationRegistry: caller is not list owner");
+    });
+
+    it("Should only let the registry owner create status lists", async function () {
+      const otherId = ethers.keccak256(ethers.toUtf8Bytes("attacker-list"));
+      await expect(
+        revocationRegistry.connect(user).createStatusList(otherId, 1000, "squat")
+      ).to.be.reverted;
     });
   });
 
@@ -153,7 +181,7 @@ describe("SovereignVault Smart Contracts", function () {
     const a = [0, 0];
     const b = [[0, 0], [0, 0]];
     const c = [0, 0];
-    const publicSignals = [1]; // 1 = valid
+    const publicSignals = [1, 18, 150]; // [isValid, minAge, maxAge]
 
     beforeEach(async function () {
       // Create DID for holder
@@ -176,7 +204,7 @@ describe("SovereignVault Smart Contracts", function () {
         )
       )
         .to.emit(zkVerifier, "CredentialVerified")
-        .withArgs(holder.address, credentialHash, 0, anyValue => true);
+        .withArgs(holder.address, credentialHash, 0, anyValue);
 
       // Replay check
       await expect(

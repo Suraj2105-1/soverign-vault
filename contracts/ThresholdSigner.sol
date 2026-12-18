@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import "@openzeppelin/contracts/access/Ownable.sol";
+import "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 
 /**
  * @title ThresholdSigner
@@ -51,8 +52,8 @@ contract ThresholdSigner is Ownable {
         address expectedAddress = _groupPublicKeys[groupId];
         require(expectedAddress != address(0), "ThresholdSigner: group not registered");
 
-        address recovered = ecrecover(messageHash, v, r, s);
-        return recovered == expectedAddress;
+        (address recovered, ECDSA.RecoverError err, ) = ECDSA.tryRecover(messageHash, v, r, s);
+        return err == ECDSA.RecoverError.NoError && recovered != address(0) && recovered == expectedAddress;
     }
 
     /**

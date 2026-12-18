@@ -16,5 +16,8 @@ module.exports = {
     hardhat: {
       chainId: 31337
     }
+  },
+  paths: {
+    tests: "./tests/unit_tests"
   }
 };

@@ -16,6 +16,8 @@ contract DIDRegistry {
 
     // Mapping from DID address to DID Document
     mapping(address => DIDDocument) private _registry;
+    // Tombstones prevent re-registration of revoked DIDs
+    mapping(address => bool) private _revoked;
 
     event DIDCreated(address indexed did, address indexed controller, string ipfsPointer);
     event DIDUpdated(address indexed did, address indexed controller, string ipfsPointer);
@@ -37,7 +39,11 @@ contract DIDRegistry {
         bytes calldata publicKey,
         string calldata ipfsPointer
     ) external {
+        require(did != address(0), "DIDRegistry: zero address");
+        require(did == msg.sender, "DIDRegistry: DID must register itself");
+        require(!_revoked[did], "DIDRegistry: DID is revoked");
         require(_registry[did].controller == address(0), "DIDRegistry: DID already exists");
+        require(publicKey.length > 0, "DIDRegistry: empty public key");
         
         _registry[did] = DIDDocument({
             controller: msg.sender,
@@ -69,6 +75,7 @@ contract DIDRegistry {
      */
     function revokeDID(address did) external onlyController(did) {
         delete _registry[did];
+        _revoked[did] = true;
         emit DIDRevoked(did);
     }
 

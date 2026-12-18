@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "@openzeppelin/contracts-upgradeable/proxy/utils/Initializable.sol";
 import "@openzeppelin/contracts-upgradeable/proxy/utils/UUPSUpgradeable.sol";
 import "@openzeppelin/contracts-upgradeable/access/OwnableUpgradeable.sol";
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
 import "./interfaces/IVerifier.sol";
 
 interface IDIDRegistry {
@@ -22,7 +23,8 @@ interface IRevocationRegistry {
 contract ZKCredentialVerifier is 
     Initializable, 
     UUPSUpgradeable, 
-    OwnableUpgradeable
+    OwnableUpgradeable,
+    ReentrancyGuard
 {
     // ============ State Variables ============
 
@@ -38,8 +40,8 @@ contract ZKCredentialVerifier is
     // Anti-replay protection
     mapping(bytes32 => bool) private _usedNonces;
 
-    // Custom reentrancy guard state
-    bool private _entered;
+    // Reserved storage gap for future upgrades
+    uint256[50] private __gap;
 
     // ============ Events ============
 
@@ -50,16 +52,7 @@ contract ZKCredentialVerifier is
         uint256 timestamp
     );
 
-    event VerifiersUpdated(address verifierAge, address verifierIncome, address verifierMembership);
-
-    // ============ Modifiers ============
-
-    modifier nonReentrant() {
-        require(!_entered, "ZKCredentialVerifier: reentrant call");
-        _entered = true;
-        _;
-        _entered = false;
-    }
+    event VerifiersUpdated(address verifierAge, address verifierIncome, address verifierMembership, address verifierCredit);
 
     /// @custom:oz-upgrades-unsafe-allow constructor
     constructor() {
@@ -94,11 +87,16 @@ contract ZKCredentialVerifier is
         address membershipVerifier,
         address creditVerifier
     ) external onlyOwner {
+        require(
+            ageVerifier != address(0) && incomeVerifier != address(0) &&
+            membershipVerifier != address(0) && creditVerifier != address(0),
+            "ZKCredentialVerifier: zero verifier address"
+        );
         verifierAge = ageVerifier;
         verifierIncome = incomeVerifier;
         verifierMembership = membershipVerifier;
         verifierCredit = creditVerifier;
-        emit VerifiersUpdated(ageVerifier, incomeVerifier, membershipVerifier);
+        emit VerifiersUpdated(ageVerifier, incomeVerifier, membershipVerifier, creditVerifier);
     }
 
     /**
@@ -142,7 +140,7 @@ contract ZKCredentialVerifier is
         bytes memory callData;
         if (proofType == 0) {
             targetVerifier = verifierAge;
-            require(publicSignals.length >= 3, "ZKCredentialVerifier: insufficient public signals for AgeRange");
+            require(publicSignals.length == 3, "ZKCredentialVerifier: invalid public signals length for AgeRange");
             uint256[3] memory inputs = [publicSignals[0], publicSignals[1], publicSignals[2]];
             callData = abi.encodeWithSignature(
                 "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[3])",
@@ -150,7 +148,7 @@ contract ZKCredentialVerifier is
             );
         } else if (proofType == 1) {
             targetVerifier = verifierIncome;
-            require(publicSignals.length >= 2, "ZKCredentialVerifier: insufficient public signals for IncomeThreshold");
+            require(publicSignals.length == 2, "ZKCredentialVerifier: invalid public signals length for IncomeThreshold");
             uint256[2] memory inputs = [publicSignals[0], publicSignals[1]];
             callData = abi.encodeWithSignature(
                 "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[2])",
@@ -158,7 +156,7 @@ contract ZKCredentialVerifier is
             );
         } else if (proofType == 2) {
             targetVerifier = verifierMembership;
-            require(publicSignals.length >= 2, "ZKCredentialVerifier: insufficient public signals for Membership");
+            require(publicSignals.length == 2, "ZKCredentialVerifier: invalid public signals length for Membership");
             uint256[2] memory inputs = [publicSignals[0], publicSignals[1]];
             callData = abi.encodeWithSignature(
                 "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[2])",
@@ -166,7 +164,7 @@ contract ZKCredentialVerifier is
             );
         } else if (proofType == 3) {
             targetVerifier = verifierCredit;
-            require(publicSignals.length >= 2, "ZKCredentialVerifier: insufficient public signals for CreditScore");
+            require(publicSignals.length == 2, "ZKCredentialVerifier: invalid public signals length for CreditScore");
             uint256[2] memory inputs = [publicSignals[0], publicSignals[1]];
             callData = abi.encodeWithSignature(
                 "verifyProof(uint256[2],uint256[2][2],uint256[2],uint256[2])",

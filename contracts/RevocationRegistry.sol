@@ -1,11 +1,15 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
+import "@openzeppelin/contracts/access/Ownable.sol";
+
 /**
  * @title RevocationRegistry
  * @notice W3C StatusList2021-compliant space-efficient revocation registry using bitmaps.
  */
-contract RevocationRegistry {
+contract RevocationRegistry is Ownable {
+    constructor() Ownable(msg.sender) {}
+
     struct StatusList {
         address owner;
         uint256[] bitmap;
@@ -34,9 +38,10 @@ contract RevocationRegistry {
         bytes32 listId,
         uint256 capacity,
         string calldata description
-    ) external {
+    ) external onlyOwner {
         require(_statusLists[listId].owner == address(0), "RevocationRegistry: listId already exists");
         require(capacity > 0, "RevocationRegistry: capacity must be greater than zero");
+        require(capacity <= 1_000_000, "RevocationRegistry: capacity too large");
 
         // Calculate array size: capacity / 256 (rounded up)
         uint256 arraySize = (capacity + 255) / 256;

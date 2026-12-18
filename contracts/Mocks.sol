@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-import "./interfaces/IVerifier.sol";
-
 /**
  * @title MockVerifier
- * @notice Mock verifier for testing the ZKCredentialVerifier before/without compiling snarkjs artifacts
+ * @notice Test-only mock verifier. Implements the exact selectors the
+ *         ZKCredentialVerifier calls (2- and 3-public-signal variants).
  */
-contract MockVerifier is IVerifier {
+contract MockVerifier {
     bool private _result = true;
 
     function setMockResult(bool result) external {
@@ -15,11 +14,20 @@ contract MockVerifier is IVerifier {
     }
 
     function verifyProof(
-        uint[2] calldata,
-        uint[2][2] calldata,
-        uint[2] calldata,
-        uint[] calldata
-    ) external view override returns (bool) {
+        uint256[2] calldata,
+        uint256[2][2] calldata,
+        uint256[2] calldata,
+        uint256[3] calldata
+    ) external view returns (bool) {
+        return _result;
+    }
+
+    function verifyProof(
+        uint256[2] calldata,
+        uint256[2][2] calldata,
+        uint256[2] calldata,
+        uint256[2] calldata
+    ) external view returns (bool) {
         return _result;
     }
 }
